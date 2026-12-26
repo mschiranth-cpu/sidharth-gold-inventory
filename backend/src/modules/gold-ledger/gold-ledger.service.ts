@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../config/database';
-import { computeLedger, type Source, type LedgerFlow } from './gold-ledger.analysis';
+import { computeLedger, summarizeFactory, summarizeFilling, summarizePolish, type Source, type LedgerFlow } from './gold-ledger.analysis';
 import { ledgerDate, type EntryInput, type ListInput, type ReviewInput } from './gold-ledger.schema';
 
 export class LedgerError extends Error {
@@ -29,14 +29,25 @@ function whereFor(query: ListInput): Prisma.GoldLedgerEntryWhereInput {
 
 export async function listEntries(query: ListInput) {
   const where = whereFor(query);
-  const [total, entries] = await prisma.$transaction([
-    prisma.goldLedgerEntry.count({ where }),
+  const requestedPage = prisma.goldLedgerEntry.findMany({
+    where, include: { source: sourceLocation }, skip: (query.page - 1) * query.limit, take: query.limit,
+    orderBy: [{ entryDate: { sort: 'desc', nulls: 'last' } }, { sortOrder: 'desc' }, { id: 'desc' }],
+  });
+  const { section } = query;
+  if (!section || section === 'handoff') {
+    const [total, entries] = await prisma.$transaction([prisma.goldLedgerEntry.count({ where }), requestedPage]);
+    return { total, entries, metrics: null };
+  }
+  const [rows, entries] = await prisma.$transaction([
     prisma.goldLedgerEntry.findMany({
-      where, include: { source: sourceLocation }, skip: (query.page - 1) * query.limit, take: query.limit,
-      orderBy: [{ entryDate: { sort: 'desc', nulls: 'last' } }, { sortOrder: 'desc' }, { id: 'desc' }],
+      where,
+      select: { entryDate: true, description: true, stage: true, values: true, revision: true, importId: true, sourceRowId: true },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
     }),
-  ]);
-  return { total, entries };
+    requestedPage,
+  ], { isolationLevel: 'RepeatableRead' });
+  const metrics = section === 'filling' ? summarizeFilling(rows) : section === 'polish' ? summarizePolish(rows) : summarizeFactory(rows);
+  return { total: rows.length, entries, metrics };
 }
 
 export async function entryDetail(id: string) {

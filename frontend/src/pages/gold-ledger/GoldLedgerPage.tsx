@@ -10,6 +10,8 @@ import {
   type LedgerAnalysis, type LedgerEntry, type LedgerSection, type Review, type SourceRow,
 } from '../../services/goldLedger.service';
 import { displayWeight, EntryEditor, errorText, factoryStages, formatValue, inputStyle, purityOptions, ReviewEditor, WorkbookCells } from './LedgerEditor';
+import { factoryOverviewKpis, findingResolved, flowKpis, flowNeedsReview, KpiCards, openingDifferences,
+  overviewKpis, qualityKpis, registerKpis } from './GoldLedgerKpis';
 
 const tabs = [
   ['overview', 'Overview'], ['filling92', '92 Filling'], ['filling75', '75 Filling'],
@@ -68,11 +70,6 @@ function Status({ value, good = false }: { value: string; good?: boolean }) {
   return <span className={'inline-block rounded-full px-2 py-0.5 text-xs font-semibold ' +
     (good ? 'bg-emerald-50 text-emerald-800' : 'bg-champagne-100 text-champagne-900')}>{value}</span>;
 }
-function Metric({ label, value }: { label: string; value: ReactNode }) {
-  return <div className="min-w-0 px-4 py-3"><span className="block text-sm text-onyx-600">{label}</span>
-    <strong className="block text-2xl font-semibold tabular-nums text-onyx-900">{value}</strong></div>;
-}
-
 const fillingHeadings = ['Date', 'Description', 'Received (g)', 'Sent (g)', 'Recorded balance (g)', 'Source'];
 const polishHeadings = ['Date', 'Description', 'Stage 1 in (g)', 'Stage 1 out (g)', 'Stage 2 in (g)', 'Stage 2 out (g)', 'Stage 2 loss (g)', 'Source'];
 const factoryHeadings = ['Date', 'Process', 'Purity', 'Description', 'Received (g)', 'Returned (g)', 'Final weight (g)', 'Source'];
@@ -127,14 +124,15 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
   const isRegister = ['filling92', 'filling75', 'polish', 'records'].includes(tab);
   const rangeValid = !from || !to || from <= to;
   const commonFilters = { from: from || undefined, to: to || undefined, purity: selectedPurity || undefined };
+  const analysisFilters = tab === 'archive' ? {} : commonFilters;
   const params = { ...commonFilters, section, q: queryText || undefined, stage: tab === 'records' ? stage || undefined : undefined, page, limit: pageSize };
   const entries = useQuery({
     queryKey: ['gold-ledger', scope, 'entries', params], queryFn: () => getLedgerEntries(params),
     enabled: isRegister && rangeValid,
   });
   const analysis = useQuery({
-    queryKey: ['gold-ledger', scope, 'analysis', commonFilters], queryFn: () => getLedgerAnalysis(commonFilters),
-    enabled: rangeValid,
+    queryKey: ['gold-ledger', scope, 'analysis', analysisFilters], queryFn: () => getLedgerAnalysis(analysisFilters),
+    enabled: tab === 'archive' || rangeValid,
   });
   const archiveParams = { workbook: archiveFilter.workbook || undefined, sheet: archiveFilter.sheet || undefined,
     row: archiveFilter.row || undefined, page, limit: pageSize };
@@ -142,6 +140,10 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
     queryKey: ['gold-ledger', scope, 'archive', archiveParams], queryFn: () => getLedgerArchive(archiveParams), enabled: tab === 'archive',
   });
   const summary = analysis.data;
+  const periods = summary?.periods ?? [];
+  const openingGaps = openingDifferences(periods, from, to);
+  const workbookCatalog = summary?.importSummary?.workbooks;
+  const archiveBooks = workbookCatalog?.filter((book) => !archiveFilter.workbook || book.name === archiveFilter.workbook);
   const active = tabs.find(([name]) => name === tab)?.[1];
   const newSection: LedgerSection = tab === 'flows' ? 'handoff' : section;
   const setView = (name: Tab) => {
@@ -154,12 +156,10 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
   };
   const flows = summary?.flows ?? [];
   const flowRoutes = Array.from(new Set(flows.map((item) => item.route))).sort();
-  const isOpen = (status: string, saved?: Review | null) => !['Confirmed by checker', 'Not applicable'].includes(saved?.status ?? '') &&
-    (/^open|ambiguous|possible|mismatch|awaiting|^short|^extra|invalid date|precedes/i.test(status) || saved?.status === 'Needs investigation');
-  const needsAttention = flows.filter((item) => isOpen(item.status, item.review)).length;
-  const viewedFlows = flows.filter((item) => (!flowRoute || flowRoute === item.route) && (!needsReview || isOpen(item.status, item.review)) &&
+  const needsAttention = flows.filter(flowNeedsReview).length;
+  const viewedFlows = flows.filter((item) => (!flowRoute || flowRoute === item.route) && (!needsReview || flowNeedsReview(item)) &&
     includes([item.route, item.status, item.purity, item.from?.label, item.from?.details, item.to?.label, item.to?.details, item.reference].join(' '), queryText));
-  const findings = (summary?.findings ?? []).filter((item) => (!needsReview || !['Confirmed by checker', 'Not applicable'].includes(item.review?.status ?? '')) &&
+  const findings = (summary?.findings ?? []).filter((item) => (!needsReview || !findingResolved(item.review)) &&
     includes([item.type, item.source, item.sourceRow, item.message].join(' '), queryText));
 
   return (
@@ -191,18 +191,13 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
           }}>Clear filters</Button>
         </div>
       )}
-      {!rangeValid && <p role="alert" className="text-sm text-red-800">Choose an end date on or after the start date.</p>}
+      {tab !== 'archive' && !rangeValid && <p role="alert" className="text-sm text-red-800">Choose an end date on or after the start date.</p>}
       {notice && <p role="status" className="rounded-lg bg-emerald-50 px-4 py-2 text-sm text-emerald-900">{notice}</p>}
       {analysis.isError && rangeValid && tab !== 'archive' && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-800">{errorText(analysis.error)}</p>}
       {rangeValid && ['overview', 'factory', 'flows', 'quality'].includes(tab) && analysis.isPending && <Empty>Loading ledger analysis…</Empty>}
 
       {tab === 'overview' && summary && rangeValid && <div className="space-y-4">
-        <div className={'grid grid-cols-2 divide-x divide-champagne-100 md:grid-cols-4 ' + wrapper}>
-          <Metric label="Filling entries" value={compact.format(summary.totals.filling)} />
-          <Metric label="Polish entries" value={compact.format(summary.totals.polish)} />
-          <Metric label="Factory movements" value={compact.format(summary.totals.factory)} />
-          <Metric label="Handoffs to review" value={compact.format(needsAttention)} />
-        </div>
+        <KpiCards label="Overview KPIs" items={overviewKpis(summary, needsAttention, openingGaps)} />
         <div className="flex flex-wrap gap-2">
           <Button variant="secondary" size="sm" onClick={() => { setView('flows'); setNeedsReview(true); }} iconRight={<ArrowRightIcon className="h-4 w-4" />}>Review open handoffs</Button>
           <Button variant="secondary" size="sm" onClick={() => setView('quality')}>Review data quality</Button>
@@ -214,8 +209,6 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
       </div>}
 
       {isRegister && rangeValid && <section aria-label={active} className="space-y-3">
-        {isFilling && summary && <FillingPeriods summary={summary} edit={edit} />}
-        {tab === 'polish' && summary && <PolishMonths summary={summary} />}
         <div className="flex flex-wrap items-end gap-3">
           <label className="min-w-[210px] flex-1 text-sm font-medium">Search descriptions, serial numbers or source rows
             <input type="search" className={inputStyle} value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} maxLength={150} />
@@ -230,6 +223,10 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
             ]));
           }}>Export page CSV</Button>}
         </div>
+        {entries.data?.metrics && <KpiCards label={active + ' KPIs'}
+          items={registerKpis(entries.data.metrics, periods.length, openingGaps)} />}
+        {isFilling && summary && <FillingPeriods summary={summary} edit={edit} />}
+        {tab === 'polish' && summary && <PolishMonths summary={summary} />}
         {entries.isPending && <Empty>Loading entries…</Empty>}
         {entries.isError && <p role="alert">{errorText(entries.error)}</p>}
         {entries.data && entries.data.entries.length === 0 && <Empty>No entries match the filters.</Empty>}
@@ -237,9 +234,9 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
           {entries.data.entries.map((row) => (
             <Cells key={row.id}>{[
               formatValue(row.entryDate), ...(row.section === 'factory' ? [row.stage, row.purity] : []),
-              <span className="block min-w-44">{row.description}{typeof row.values.sin === 'number' && <small className="block text-onyx-600">Serial {row.values.sin}</small>}</span>,
+              <span key="description" className="block min-w-44">{row.description}{typeof row.values.sin === 'number' && <small className="block text-onyx-600">Serial {row.values.sin}</small>}</span>,
               ...recordColumns(row).map(displayWeight), locationLabel(row),
-              <ActionLink onClick={() => edit(row.id)}>Edit entry</ActionLink>,
+              <ActionLink key="edit" onClick={() => edit(row.id)}>Edit entry</ActionLink>,
             ]}</Cells>
           ))}
         </Table>}
@@ -247,6 +244,7 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
       </section>}
 
       {tab === 'factory' && summary && rangeValid && <section className="space-y-3">
+        <KpiCards label="Factory Overview KPIs" items={factoryOverviewKpis(summary.metrics.factory)} />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-lg font-semibold">Movement by process</h2>
           <Button variant="secondary" size="sm" onClick={() => setView('records')}>Browse factory records</Button>
@@ -277,33 +275,36 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
               findings.map((r) => [r.type, r.date, r.source, r.sourceRow, r.message, r.review?.status, r.review?.note]))}>Export results CSV</Button>
         </div>
         {tab === 'flows' ? <>
-          <p className="text-sm text-onyx-600">Open and possible matches are waiting for source or weight confirmation. Review each one against the linked entries.</p>
+          <KpiCards label="Flow Reconciliation KPIs" items={flowKpis(viewedFlows)} />
+          <p className="text-sm text-onyx-600">A dash marks a missing linked step or an unrecorded weight. The difference shows sent weight minus received weight, or the process loss saved for an imported handoff. Use Review to record what you found.</p>
           {viewedFlows.length === 0 ? <Empty>No handoffs match the filters.</Empty> :
             <Table headings={['Route', 'From', 'To', 'Sent', 'Received', 'Difference', 'Check', 'Actions']}>
               {viewedFlows.slice((page - 1) * pageSize, page * pageSize).map((item, index) => (
                 <Cells key={item.id + '/' + index}>{[
-                  <>{item.route}<small className="block text-onyx-600">{item.purity}</small></>,
-                  item.from ? <div className="min-w-36">{item.from.entryId ? <ActionLink onClick={() => edit(item.from!.entryId!)}>{item.from.label}</ActionLink> : item.from.label}
+                  <span key="route">{item.route}<small className="block text-onyx-600">{item.purity}</small></span>,
+                  item.from ? <div key="from" className="min-w-36">{item.from.entryId ? <ActionLink onClick={() => edit(item.from!.entryId!)}>{item.from.label}</ActionLink> : item.from.label}
                     <small className="block text-onyx-600">{item.from.date} {item.from.details}</small></div> : '—',
-                  item.to ? <div className="min-w-36">{item.to.entryId ? <ActionLink onClick={() => edit(item.to!.entryId!)}>{item.to.label}</ActionLink> : item.to.label}
+                  item.to ? <div key="to" className="min-w-36">{item.to.entryId ? <ActionLink onClick={() => edit(item.to!.entryId!)}>{item.to.label}</ActionLink> : item.to.label}
                     <small className="block text-onyx-600">{item.to.date} {item.to.details}</small></div> : '—',
                   displayWeight(item.sent), displayWeight(item.received), displayWeight(item.difference),
-                  <div className="min-w-32"><Status value={item.status} good={!isOpen(item.status, item.review)} />
+                  <div key="status" className="min-w-32"><Status value={item.status} good={!flowNeedsReview(item)} />
                     {item.review && <small className="mt-1 block text-onyx-600">{item.review.status} {item.review.note}</small>}</div>,
-                  <ActionLink onClick={() => setReview({ id: item.id, review: item.review })}>Review</ActionLink>,
+                  <ActionLink key="review" onClick={() => setReview({ id: item.id, review: item.review })}>Review</ActionLink>,
                 ]}</Cells>
               ))}
             </Table>}
           <Pager total={viewedFlows.length} page={page} setPage={setPage} />
         </> : <>
+          <KpiCards label="Data Quality KPIs" items={qualityKpis(findings)} />
+          <p className="text-sm text-onyx-600">Use the workbook source and row to check each finding. Findings without a linked entry may need to be reviewed in Workbook Reference.</p>
           {findings.length === 0 ? <Empty>No data quality findings match the filters.</Empty> :
             <Table headings={['Finding', 'Date', 'Workbook source', 'Details', 'Review', 'Actions']}>
               {findings.slice((page - 1) * pageSize, page * pageSize).map((item, index) => (
                 <Cells key={item.id + '/' + index}>{[
                   item.type, formatValue(item.date), item.entryId
-                    ? <ActionLink onClick={() => edit(item.entryId!)}>{item.source} {item.sourceRow && '#' + item.sourceRow}</ActionLink> : item.source,
+                    ? <ActionLink key="source" onClick={() => edit(item.entryId!)}>{item.source} {item.sourceRow && '#' + item.sourceRow}</ActionLink> : item.source,
                   item.message, item.review ? item.review.status + ' ' + item.review.note : 'Unreviewed',
-                  <ActionLink onClick={() => setReview({ id: item.id, review: item.review })}>Review</ActionLink>,
+                  <ActionLink key="review" onClick={() => setReview({ id: item.id, review: item.review })}>Review</ActionLink>,
                 ]}</Cells>
               ))}
             </Table>}
@@ -316,21 +317,28 @@ function GoldLedgerWorkspace({ scope }: { scope: string }) {
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="text-sm font-medium">Workbook<select className={inputStyle} value={archiveFilter.workbook}
             onChange={(e) => { setArchiveFilter({ workbook: e.target.value, sheet: '', row: archiveFilter.row }); setPage(1); }}>
-            <option value="">All workbooks</option>{summary?.importSummary?.workbooks.map((book) => <option key={book.name}>{book.name}</option>)}
+            <option value="">All workbooks</option>{workbookCatalog?.map((book) => <option key={book.name}>{book.name}</option>)}
           </select></label>
           <label className="text-sm font-medium">Sheet<select className={inputStyle} value={archiveFilter.sheet}
             onChange={(e) => { setArchiveFilter({ ...archiveFilter, sheet: e.target.value }); setPage(1); }}>
-            <option value="">All sheets</option>{summary?.importSummary?.workbooks.find((book) => book.name === archiveFilter.workbook)?.sheets
+            <option value="">All sheets</option>{workbookCatalog?.find((book) => book.name === archiveFilter.workbook)?.sheets
               .map((sheet) => <option key={sheet.name} value={sheet.name}>{sheet.name} ({sheet.rows} rows)</option>)}
           </select></label>
           <label className="text-sm font-medium">Excel row number<input className={inputStyle} type="number" min={1} max={1048576} value={archiveFilter.row}
             onChange={(e) => { setArchiveFilter({ ...archiveFilter, row: e.target.value }); setPage(1); }} /></label>
         </div>
+        {archive.data && <KpiCards label="Workbook Reference KPIs" items={[
+          { label: 'Workbooks', value: archiveBooks ? compact.format(archiveBooks.length) : '—', description: 'Original workbooks in the selected catalog.' },
+          { label: 'Worksheets', value: archiveBooks ? compact.format(archiveBooks.reduce((total, book) =>
+            total + book.sheets.filter((sheet) => !archiveFilter.sheet || sheet.name === archiveFilter.sheet).length, 0)) : '—',
+            description: 'Catalog sheets matching the workbook and sheet filters.' },
+          { label: 'Matching original rows', value: compact.format(archive.data.total), description: 'Saved source rows matching all reference filters, including the Excel row number.' },
+        ]} />}
         {archive.isPending && <Empty>Loading workbook reference…</Empty>}
         {archive.isError && <p role="alert">{errorText(archive.error)}</p>}
         {!!archive.data?.archived.length && <Table headings={['Workbook', 'Sheet', 'Row', 'Saved cells', 'Actions']}>
           {archive.data.archived.map((row) => <Cells key={row.id}>{[
-            row.workbook, row.sheet, row.rowNumber, row.cells?.length, <ActionLink onClick={() => setSelectedSource(row)}>Open original row</ActionLink>,
+            row.workbook, row.sheet, row.rowNumber, row.cells?.length, <ActionLink key="source" onClick={() => setSelectedSource(row)}>Open original row</ActionLink>,
           ]}</Cells>)}
         </Table>}
         {archive.data && archive.data.total === 0 && <Empty>No workbook rows match the filters.</Empty>}

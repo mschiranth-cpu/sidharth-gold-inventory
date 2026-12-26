@@ -4,6 +4,7 @@ import { ledgerDate, type ListInput } from './gold-ledger.schema';
 
 type Location = { id: string; workbook: string; sheet: string; rowNumber: number };
 type Row = GoldLedgerEntry & { source: Location | null };
+type MetricRow = Pick<GoldLedgerEntry, 'entryDate' | 'description' | 'stage' | 'values' | 'revision' | 'importId' | 'sourceRowId'>;
 type LegacyFlow = {
   route: string; status: string; purity: string; weight: number | null;
   from_sheet: string; from_row: number | null; from_date: string | null; from_details: string;
@@ -25,8 +26,8 @@ type OriginalEdit = { recordId: string; before: unknown };
 
 const round = (value: number) => Math.round(value * 10_000) / 10_000;
 const difference = (a: number | null, b: number | null) => a !== null && b !== null ? round(a - b) : null;
-const values = (row: Row) => row.values as Record<string, unknown>;
-const field = (row: Row, name: string) => {
+const values = (row: Pick<Row, 'values'>) => row.values as Record<string, unknown>;
+const field = (row: Pick<Row, 'values'>, name: string) => {
   const value = values(row)[name];
   return typeof value === 'number' ? value : null;
 };
@@ -41,7 +42,7 @@ const samePurity = (a: string, b: string) => a.split('/').some((value) => b.spli
 const usableDate = (date: string | null) => ledgerDate.safeParse(date).success;
 const dayGap = (a: string | null, b: string | null) =>
   usableDate(a) && usableDate(b) ? Math.abs(Date.parse(a!) - Date.parse(b!)) / 86_400_000 : Infinity;
-const opening = (row: Row) => values(row).opening === true ||
+const opening = (row: Pick<Row, 'values' | 'description'>) => values(row).opening === true ||
   (values(row).opening === undefined && (field(row, 'sin') === 1 || /\b(opening|o\/p)\b/i.test(row.description)));
 const receivedWeight = (row: Row) => field(row, 'issue_weight');
 const processOutput = (row: Row) => field(row, row.stage === 'Setting' ? 'final_weight' : 'return_weight');
@@ -340,11 +341,76 @@ function manualFlow(row: Row) {
   return flow('Manual handoff', row.purity, status, from, to, sent, received);
 }
 
-function polishWeights(row: Row) {
+function polishWeights(row: Pick<Row, 'revision' | 'importId' | 'values'>) {
   const adjusted = row.revision > 1 || !row.importId;
   const stage1 = adjusted ? difference(field(row, 'recv1'), field(row, 'ret1')) : field(row, 'bal1');
   const stage2 = adjusted ? difference(field(row, 'recv2'), field(row, 'ret2')) : field(row, 'bal2');
   return { stage1, stage2, total: stage1 === null && stage2 === null ? null : round((stage1 ?? 0) + (stage2 ?? 0)) };
+}
+
+function sumRecorded(weights: (number | null)[]) {
+  const recorded = weights.filter((weight): weight is number => weight !== null);
+  return recorded.length ? round(recorded.reduce((total, weight) => total + weight, 0)) : null;
+}
+
+export function summarizeFilling(rows: MetricRow[]) {
+  let closing: number | null = null;
+  let closingDate: string | null = null;
+  // Both callers supply ledger order, so the last balance on the same date wins.
+  for (const row of rows) {
+    const balance = field(row, 'bal');
+    const date = row.entryDate;
+    if (balance === null || !date || !usableDate(date) || (values(row).outlier_date && row.revision === 1)) continue;
+    if (closingDate === null || date >= closingDate) {
+      closing = balance;
+      closingDate = date;
+    }
+  }
+  return {
+    section: 'filling' as const,
+    count: rows.length,
+    closing,
+    closingDate,
+    issued: sumRecorded(rows.filter((row) => !opening(row)).map((row) => field(row, 'issue'))),
+    returned: sumRecorded(rows.map((row) => field(row, 'ret'))),
+  };
+}
+
+export function summarizePolish(rows: MetricRow[]) {
+  const losses = rows.map((row) => polishWeights(row).stage2).filter((loss): loss is number => loss !== null);
+  const handled = sumRecorded(rows.map((row) => field(row, 'recv1')));
+  const loss = sumRecorded(losses);
+  return {
+    section: 'polish' as const,
+    count: rows.length,
+    handled,
+    loss,
+    lossRate: handled !== null && handled > 0 && loss !== null ? loss / handled : null,
+    largestLoss: losses.length ? losses.reduce((largest, loss) => Math.max(largest, loss)) : null,
+    noted: rows.filter((row) => {
+      const note = values(row).note;
+      return typeof note === 'string' && note.trim().length > 0;
+    }).length,
+    withoutLoss: rows.length - losses.length,
+  };
+}
+
+export function summarizeFactory(rows: MetricRow[]) {
+  const deltas = rows.filter((row) => ['Magnet', 'Polish', 'Setting polish'].includes(row.stage))
+    .map((row) => difference(field(row, 'issue_weight'), field(row, 'return_weight')));
+  return {
+    section: 'factory' as const,
+    count: rows.length,
+    sourceRows: new Set(rows.flatMap((row) => row.sourceRowId ? [row.sourceRowId] : [])).size,
+    dateExceptions: rows.filter((row) => !usableDate(row.entryDate)).length,
+    input: sumRecorded(rows.map((row) => field(row, 'issue_weight'))),
+    output: sumRecorded(rows.map((row) => {
+      const returned = field(row, 'return_weight') ?? field(row, 'gross_return_weight');
+      return ['Setting', 'Close setting'].includes(row.stage) ? field(row, 'final_weight') ?? returned : returned;
+    })),
+    polishDelta: sumRecorded(deltas),
+    pairedPolishRows: deltas.filter((delta) => delta !== null).length,
+  };
 }
 
 function fillingPeriods(rows: Row[]) {
@@ -465,6 +531,12 @@ export function computeLedger(rows: Row[], legacy: Source | undefined, filter: F
   }
   return {
     flows, findings, periods, stageTotals: [...stageTotals.values()],
+    metrics: {
+      filling92: summarizeFilling(active.filter((row) => row.section === 'filling' && row.purity === '92')),
+      filling75: summarizeFilling(active.filter((row) => row.section === 'filling' && row.purity === '75')),
+      polish: summarizePolish(active.filter((row) => row.section === 'polish')),
+      factory: summarizeFactory(active.filter((row) => row.section === 'factory')),
+    },
     fillingSeries: [...closingByDate.values()].sort((a, b) => a.date.localeCompare(b.date)),
     polishMonthly: [...monthly.values()].sort((a, b) => a.month.localeCompare(b.month)),
     totals: { entries: active.length, filling: active.filter((row) => row.section === 'filling').length,

@@ -17,8 +17,16 @@ export type LedgerFinding = { id: string; type: string; date: string | null; sou
 export type FlowEndpoint = { entryId: string | null; label: string; date: string | null; details: string };
 export type LedgerFlow = { id: string; route: string; status: string; purity: string; from: FlowEndpoint | null; to: FlowEndpoint | null;
   sent: number | null; received: number | null; difference: number | null; reference: number | null; review: Review | null };
+export type FillingMetrics = { section: 'filling'; count: number; closing: number | null; closingDate: string | null;
+  issued: number | null; returned: number | null };
+export type PolishMetrics = { section: 'polish'; count: number; handled: number | null; loss: number | null;
+  lossRate: number | null; largestLoss: number | null; noted: number; withoutLoss: number };
+export type FactoryMetrics = { section: 'factory'; count: number; sourceRows: number; dateExceptions: number;
+  input: number | null; output: number | null; polishDelta: number | null; pairedPolishRows: number };
+export type RegisterMetrics = FillingMetrics | PolishMetrics | FactoryMetrics;
 export type LedgerAnalysis = {
   totals: { entries: number; filling: number; polish: number; factory: number };
+  metrics: { filling92: FillingMetrics; filling75: FillingMetrics; polish: PolishMetrics; factory: FactoryMetrics };
   stageTotals: { stage: string; purity: string; count: number; received: number; returned: number; loss: number }[];
   polishMonthly: { month: string; loss: number; received: number }[];
   fillingSeries: { date: string; filling92?: number; filling75?: number }[];
@@ -45,7 +53,7 @@ export function useGoldLedgerAccess() {
 }
 
 export async function getLedgerEntries(params: Filters) {
-  return (await apiGet<Envelope<{ entries: LedgerEntry[]; total: number }>>('/gold-ledger/entries', { params })).data;
+  return (await apiGet<Envelope<{ entries: LedgerEntry[]; total: number; metrics: RegisterMetrics | null }>>('/gold-ledger/entries', { params })).data;
 }
 export async function getLedgerEntry(id: string) {
   return (await apiGet<Envelope<{ entry: LedgerEntry; changes: LedgerChange[] }>>('/gold-ledger/entries/' + id)).data;
