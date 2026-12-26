@@ -184,6 +184,7 @@ const CheckInPage = lazy(() => import('./pages/attendance/CheckInPage'));
 const CheckOutPage = lazy(() => import('./pages/attendance/CheckOutPage'));
 const AttendanceDashboard = lazy(() => import('./pages/attendance/AttendanceDashboard'));
 const PayrollDashboard = lazy(() => import('./pages/payroll/PayrollDashboard'));
+const GoldLedgerPage = lazy(() => import('./pages/gold-ledger/GoldLedgerPage'));
 
 // ============================================
 // SUSPENSE WRAPPER COMPONENT
@@ -1070,6 +1071,14 @@ function App() {
                 <LazyRoute>
                   <PayrollDashboard />
                 </LazyRoute>
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="gold-ledger"
+            element={
+              <ProtectedRoute allowedRoles={[UserRole.ADMIN]}>
+                <LazyRoute><GoldLedgerPage /></LazyRoute>
               </ProtectedRoute>
             }
           />

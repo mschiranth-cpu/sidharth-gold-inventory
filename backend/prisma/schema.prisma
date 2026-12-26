@@ -1957,3 +1957,68 @@ model EmployeeLoan {
   @@index([status])
   @@map("employee_loans")
 }
+// Gold Ledger imports retain the workbook values independently of corrected entries.
+model GoldLedgerImport {
+  id         String   @id
+  manifest   Json
+  importedAt DateTime @default(now())
+  sourceRows GoldLedgerSourceRow[]
+  entries    GoldLedgerEntry[]
+  @@map("gold_ledger_imports")
+}
+
+model GoldLedgerSourceRow {
+  id        String @id
+  importId  String
+  batch     GoldLedgerImport @relation(fields: [importId], references: [id])
+  workbook  String
+  sheet     String
+  rowNumber Int
+  cells     Json
+  entries   GoldLedgerEntry[]
+  @@unique([importId, workbook, sheet, rowNumber])
+  @@index([workbook, sheet, rowNumber])
+  @@map("gold_ledger_source_rows")
+}
+
+model GoldLedgerEntry {
+  id          String @id @default(uuid())
+  section     String
+  entryDate   String?
+  purity      String
+  stage       String
+  description String
+  sortOrder   Int @default(0)
+  values      Json
+  importId    String?
+  batch       GoldLedgerImport? @relation(fields: [importId], references: [id])
+  sourceRowId String?
+  source      GoldLedgerSourceRow? @relation(fields: [sourceRowId], references: [id])
+  revision    Int @default(1)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  @@index([section, entryDate, id])
+  @@index([importId])
+  @@map("gold_ledger_entries")
+}
+
+model GoldLedgerReview {
+  id        String @id
+  status    String
+  note      String
+  revision  Int @default(1)
+  updatedAt DateTime @updatedAt
+  @@map("gold_ledger_reviews")
+}
+
+model GoldLedgerChange {
+  id        String @id @default(uuid())
+  recordId  String
+  actorId   String
+  action    String
+  before    Json?
+  after     Json
+  createdAt DateTime @default(now())
+  @@index([recordId, createdAt])
+  @@map("gold_ledger_changes")
+}

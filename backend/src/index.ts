@@ -42,6 +42,7 @@ import submissionsRoutes, { orderSubmissionRouter } from './modules/submissions/
 import notificationsRoutes from './modules/notifications/notifications.routes';
 import { reportRoutes } from './modules/reports';
 import { healthRoutes } from './modules/health/health.routes';
+import goldLedgerRoutes from './modules/gold-ledger/gold-ledger.routes';
 import assignmentRoutes from './modules/assignments/assignment.routes';
 import activityRoutes from './modules/activity/activity.routes';
 import workersRoutes from './modules/workers/workers.routes';
@@ -187,6 +188,7 @@ app.use('/api/stones', stoneRoutes); // Real stone & stone inventory (Phase 3)
 app.use('/api/factory-inventory', factoryInventoryRoutes); // Factory inventory (Phase 4)
 app.use('/api/attendance', attendanceRoutes); // Attendance system (Phase 5)
 app.use('/api/payroll', payrollRoutes); // Payroll system (Phase 5)
+app.use('/api/gold-ledger', goldLedgerRoutes);
 app.use('/api/market-rates', marketRatesRoutes); // Live Bangalore bullion rates (scraped from Ambicaa)
 app.use('/api/vendors', vendorRoutes); // Vendor master + GST realtime lookup
 app.use('/api/sieve-sizes', sieveSizeRoutes); // Diamond sieve master (read-only)

@@ -19,6 +19,7 @@ param(
     [switch]$Initialize,
     [switch]$Apply,
     [switch]$Validate,
+    [switch]$WithGoldLedgerSchema,
     [string]$Rollback,
     [switch]$LibraryOnly
 )
@@ -278,6 +279,73 @@ function Assert-DeploymentHealth {
     }
 }
 
+function Get-GoldLedgerSchemaPaths {
+    'backend/prisma/schema.prisma'
+    'backend/prisma/migrations/20261226000000_add_gold_ledger/migration.sql'
+}
+
+function Assert-GoldLedgerSchemaChange {
+    param($Context, [hashtable]$WorkspaceFiles, [hashtable]$ProductionFiles)
+    $schema, $migration = Get-GoldLedgerSchemaPaths
+    if ($ProductionFiles.ContainsKey($migration) -or -not $WorkspaceFiles.ContainsKey($migration)) {
+        throw 'Gold Ledger rollout requires exactly one new migration file.'
+    }
+    $old = [IO.File]::ReadAllText((Join-ContainedPath $Context.ProductionRoot $schema)).Replace("`r`n", "`n").TrimEnd()
+    $new = [IO.File]::ReadAllText((Join-ContainedPath $Context.WorkspaceRoot $schema)).Replace("`r`n", "`n")
+    if (-not $new.StartsWith($old + "`n", [StringComparison]::Ordinal)) {
+        throw 'Gold Ledger rollout cannot change existing Prisma models.'
+    }
+    $added = $new.Substring($old.Length)
+    $models = @([regex]::Matches($added, '(?m)^model (\w+) \{') | ForEach-Object { $_.Groups[1].Value })
+    if (($models -join ',') -cne 'GoldLedgerImport,GoldLedgerSourceRow,GoldLedgerEntry,GoldLedgerReview,GoldLedgerChange' -or
+        ($added -replace '(?ms)^model \w+ \{\r?\n.*?^\}\s*|(?m)^//[^\n]*', '').Trim()) {
+        throw 'Gold Ledger rollout allows only its five new Prisma models.'
+    }
+    $sql = [IO.File]::ReadAllText((Join-ContainedPath $Context.WorkspaceRoot $migration)).Replace("`r`n", "`n")
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $checksum = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($sql))).Replace('-', '') }
+    finally { $hasher.Dispose() }
+    if ($checksum -cne '7E8CBF00D09C5C303B00E2409972C5E4075B2EFF6B3D2D357345F35C2207A201') {
+        throw 'Gold Ledger migration differs from the reviewed additive SQL.'
+    }
+    $allowed = @{}
+    foreach ($path in $ProductionFiles.Keys) { $allowed[$path] = $ProductionFiles[$path] }
+    foreach ($path in @($schema, $migration)) { $allowed[$path] = $WorkspaceFiles[$path] }
+    Assert-EquivalentSourceDigests $WorkspaceFiles $allowed $Context.WorkspaceRoot $Context.ProductionRoot 'The Gold Ledger rollout includes unrelated schema or dependency changes.'
+    return $allowed
+}
+
+function Initialize-GoldLedgerStageDependencies {
+    param($Context, [string]$StageRoot)
+    $node = (Get-Command node.exe -ErrorAction Stop).Source
+    $backend = Join-Path $Context.ProductionRoot 'backend'
+    $stageBackend = Join-Path $StageRoot 'backend'
+    $stageModules = Join-Path $stageBackend 'node_modules'
+    & $node (Join-Path $Context.WorkspaceRoot 'scripts\verify-gold-ledger-schema.cjs') $backend
+    if ($LASTEXITCODE -ne 0) { throw 'Production Gold Ledger has not passed database verification.' }
+    & robocopy.exe (Join-Path $backend 'node_modules') $stageModules /E /XJ /MT:16 /R:0 /W:0 /NFL /NDL /NJH /NJS /NP | ForEach-Object { Write-Host "$_" }
+    if ($LASTEXITCODE -ge 8) { throw 'Unable to copy backend dependencies into the isolated staging directory.' }
+    $skipAutoinstall = $env:PRISMA_GENERATE_SKIP_AUTOINSTALL
+    Push-Location $stageBackend
+    try {
+        $env:PRISMA_GENERATE_SKIP_AUTOINSTALL = 'true'
+        & $node (Join-Path $stageModules 'prisma\build\index.js') generate --schema prisma/schema.prisma | ForEach-Object { Write-Host "$_" }
+        if ($LASTEXITCODE -ne 0) { throw 'Staged Gold Ledger Prisma Client generation failed.' }
+        # Prisma embeds a formatted copy in the generated client.
+        $formatted = Join-Path $StageRoot 'gold-ledger.formatted.prisma'
+        Copy-DeploymentFile (Join-Path $stageBackend 'prisma\schema.prisma') $formatted
+        & $node (Join-Path $stageModules 'prisma\build\index.js') format --schema $formatted | ForEach-Object { Write-Host "$_" }
+        if ($LASTEXITCODE -ne 0) { throw 'Prisma could not format the staged schema for client verification.' }
+    } finally {
+        $env:PRISMA_GENERATE_SKIP_AUTOINSTALL = $skipAutoinstall
+        Pop-Location
+    }
+    $generatedSchema = Join-Path $stageModules '.prisma\client\schema.prisma'
+    if (-not (Test-EquivalentSourceFile $generatedSchema $formatted)) {
+        throw 'The staged Prisma Client does not contain the staged Gold Ledger schema.'
+    }
+}
+
 function Invoke-StageBuild {
     param($Context, [string]$StageRoot, [bool]$BuildBackend, [bool]$BuildFrontend)
     $node = (Get-Command node.exe -ErrorAction Stop).Source
@@ -286,7 +354,9 @@ function Invoke-StageBuild {
         $dependencies = Join-Path $Context.ProductionRoot "$side\node_modules"
         if (-not (Test-Path -LiteralPath $dependencies -PathType Container)) { throw "Production $side dependencies are missing." }
         $link = Join-Path $StageRoot "$side\node_modules"
-        New-Item -ItemType Junction -Path $link -Target $dependencies | Out-Null
+        $useJunction = -not (Test-Path -LiteralPath $link -PathType Container)
+        if ($useJunction) { New-Item -ItemType Junction -Path $link -Target $dependencies | Out-Null }
+        else { $dependencies = $link }
         try {
             Push-Location (Join-Path $StageRoot $side)
             try {
@@ -304,7 +374,7 @@ function Invoke-StageBuild {
             } finally { Pop-Location }
         } finally {
             # Directory.Delete removes the junction itself without traversing its target.
-            if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
+            if ($useJunction -and (Test-Path -LiteralPath $link)) { [IO.Directory]::Delete($link) }
         }
     }
     if ($BuildBackend -and -not (Test-Path -LiteralPath (Join-Path $StageRoot 'backend\dist\index.js'))) { throw 'Backend build did not produce dist/index.js.' }
@@ -367,10 +437,13 @@ function Invoke-WorkspaceDeployment {
     param(
         [string]$WorkspaceRoot, [string]$ProductionRoot, [string]$ServiceName = 'AtivaGoldInventoryBackend',
         [string]$HealthBaseUrl = 'http://localhost:3000', [string]$PublicBaseUrl = 'https://ativa-jewels.com',
-        [switch]$Initialize, [switch]$Apply, [switch]$Validate, [string]$Rollback
+        [switch]$Initialize, [switch]$Apply, [switch]$Validate, [switch]$WithGoldLedgerSchema, [string]$Rollback
     )
     if (@(@($Initialize, $Validate) | Where-Object { $_ }).Count -gt 1 -or ($Initialize -and ($Apply -or $Rollback)) -or ($Validate -and ($Apply -or $Rollback))) {
         throw 'Choose initialization, validation, deployment, or rollback as separate operations.'
+    }
+    if ($WithGoldLedgerSchema -and ($Initialize -or $Rollback)) {
+        throw 'The Gold Ledger schema option is only for preview, validation or deployment.'
     }
     $workspace = Get-CanonicalDirectory $WorkspaceRoot
     $production = Get-CanonicalDirectory $ProductionRoot
@@ -405,8 +478,12 @@ function Invoke-WorkspaceDeployment {
         $workspaceFiles = Get-SourceDigests $workspace
         $productionFiles = Get-SourceDigests $production
         $protected = Get-ProtectedDigests $workspace
-        if (-not $Rollback) {
-            Assert-EquivalentSourceDigests $protected (Get-ProtectedDigests $production) $workspace $production 'Dependencies or Prisma files differ. Handle installation/schema patches separately before using this helper.'
+        $productionProtected = Get-ProtectedDigests $production
+        $expectedProtected = $productionProtected
+        if ($WithGoldLedgerSchema) {
+            $expectedProtected = Assert-GoldLedgerSchemaChange $context $protected $productionProtected
+        } elseif (-not $Rollback) {
+            Assert-EquivalentSourceDigests $protected $productionProtected $workspace $production 'Dependencies or Prisma files differ. Handle installation/schema patches separately before using this helper.'
         }
         if ($Initialize) {
             if (Test-Path -LiteralPath $context.StatePath) { throw 'A baseline already exists. It will not be overwritten; reconcile production drift explicitly.' }
@@ -430,7 +507,11 @@ function Invoke-WorkspaceDeployment {
             if ($manifest.DeploymentId -ne $Rollback -or $manifest.ProductionRoot -ne $production -or
                 $manifest.Status -ne 'Deployed' -or $state.DeploymentId -ne $Rollback) { throw 'Only the latest successful deployment for this production directory can be rolled back.' }
             foreach ($entry in $manifest.Operations) {
-                if (-not ((Test-ManagedRelativePath $entry.Path) -or $entry.Path -match '^(backend|frontend)/dist/')) { throw 'The rollback manifest contains an unmanaged path.' }
+                if (-not ((Test-ManagedRelativePath $entry.Path) -or $entry.Path -match '^(backend|frontend)/dist/' -or
+                    ($manifest.PSObject.Properties['GoldLedgerSchema'] -and $manifest.GoldLedgerSchema -and
+                     ($entry.Path -in (Get-GoldLedgerSchemaPaths) -or $entry.Path -match '^backend/node_modules/\.prisma/client/[^/\\]+$')))) {
+                    throw 'The rollback manifest contains an unmanaged path.'
+                }
                 if ((Get-FileDigest (Join-ContainedPath $production $entry.Path)) -cne $entry.AfterHash) { throw "Production rollback conflict: $($entry.Path)" }
             }
             if (-not $Apply) { return [PSCustomObject]@{ Status='Preview'; DeploymentId=$Rollback; Changes=@($manifest.Operations) } }
@@ -448,8 +529,11 @@ function Invoke-WorkspaceDeployment {
                 $expectedKey = $entry.Path
                 if ($entry.Path.StartsWith('backend/dist/')) { $expectedMap = $expectedRestore.Backend; $expectedKey = $entry.Path.Substring(13) }
                 elseif ($entry.Path.StartsWith('frontend/dist/')) { $expectedMap = $expectedRestore.Frontend; $expectedKey = $entry.Path.Substring(14) }
-                if ($entry.BeforeHash) { $expectedMap[$expectedKey] = $entry.BeforeHash }
-                else { $expectedMap.Remove($expectedKey) }
+                elseif ($entry.Path -in (Get-GoldLedgerSchemaPaths)) { $expectedMap = $expectedRestore.Protected }
+                if ($entry.Path -notmatch '^backend/node_modules/\.prisma/client/') {
+                    if ($entry.BeforeHash) { $expectedMap[$expectedKey] = $entry.BeforeHash }
+                    else { $expectedMap.Remove($expectedKey) }
+                }
                 $recoveryOperations += [PSCustomObject]@{ Path=$entry.Path; BeforeHash=$entry.AfterHash; AfterHash=$entry.BeforeHash }
                 if ($entry.AfterHash) {
                     $backup = Join-ContainedPath $runRoot ("rollback-before/" + $entry.Path)
@@ -493,12 +577,19 @@ function Invoke-WorkspaceDeployment {
                 $changes += [PSCustomObject]@{ Path=$path; Action=$action; BeforeHash=$productionFiles[$path]; AfterHash=$workspaceFiles[$path] }
             }
         }
-        $buildBackend = $Validate -or @($changes | Where-Object { $_.Path -match '^backend/(src/|tsconfig\.json$|openapi\.yaml$)' }).Count -gt 0
+        $buildBackend = $WithGoldLedgerSchema -or $Validate -or @($changes | Where-Object { $_.Path -match '^backend/(src/|tsconfig\.json$|openapi\.yaml$)' }).Count -gt 0
         $buildFrontend = $Validate -or @($changes | Where-Object { $_.Path -match '^frontend/' }).Count -gt 0
         Write-Host ("{0} source changes; backend build: {1}; frontend build: {2}" -f $changes.Count, $buildBackend, $buildFrontend)
         foreach ($change in $changes) { Write-Host ("  {0}: {1}" -f $change.Action, $change.Path) }
-        if ($changes.Count -eq 0 -and -not $Validate) { return [PSCustomObject]@{ Status='NoChanges'; Changes=@() } }
+        if ($WithGoldLedgerSchema) { Write-Host 'Gold Ledger rollout includes the reviewed migration files and a regenerated Prisma Client.' }
+        if ($changes.Count -eq 0 -and -not ($Validate -or $WithGoldLedgerSchema)) { return [PSCustomObject]@{ Status='NoChanges'; Changes=@() } }
         if (-not $Apply -and -not $Validate) { return [PSCustomObject]@{ Status='Preview'; Changes=$changes; BuildBackend=$buildBackend; BuildFrontend=$buildFrontend } }
+        if ($Apply -and $WithGoldLedgerSchema) {
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            if (-not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                throw 'Apply the Gold Ledger rollout in an elevated PowerShell session to restart the production backend service.'
+            }
+        }
         Assert-DeploymentService $context
         Assert-DeploymentHealth $context $true
         $id = [DateTime]::Now.ToString('yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -509,12 +600,27 @@ function Invoke-WorkspaceDeployment {
         foreach ($path in $protected.Keys) { Copy-DeploymentFile (Join-ContainedPath $workspace $path) (Join-ContainedPath $stageRoot $path) }
         Assert-SameDigests $workspaceFiles (Get-SourceDigests $stageRoot) 'Staged source did not match the captured workspace.'
         Assert-SameDigests $protected (Get-ProtectedDigests $stageRoot) 'Staged dependencies/schema did not match the captured workspace.'
+        if ($WithGoldLedgerSchema) { Initialize-GoldLedgerStageDependencies $context $stageRoot }
         Invoke-StageBuild $context $stageRoot $buildBackend $buildFrontend
         Assert-SameDigests $workspaceFiles (Get-SourceDigests $workspace) 'Workspace source changed while staging. Run the deployment again.'
         Assert-SameDigests $protected (Get-ProtectedDigests $workspace) 'Dependencies or schema changed while staging.'
         Assert-ProductionBaseline $context $state
         if ($Validate) { return [PSCustomObject]@{ Status='Validated'; DeploymentId=$id; Changes=$changes } }
         $operations = @($changes | ForEach-Object { [PSCustomObject]@{ Path=$_.Path; BeforeHash=$_.BeforeHash; AfterHash=$_.AfterHash } })
+        if ($WithGoldLedgerSchema) {
+            foreach ($path in Get-GoldLedgerSchemaPaths) {
+                $operations += [PSCustomObject]@{ Path=$path; BeforeHash=$productionProtected[$path]; AfterHash=$protected[$path] }
+            }
+            $client = 'backend/node_modules/.prisma/client'
+            $previous = Get-TreeDigests (Join-ContainedPath $production $client)
+            $next = Get-TreeDigests (Join-ContainedPath $stageRoot $client)
+            foreach ($path in @(@($previous.Keys) + @($next.Keys) | Sort-Object -Unique)) {
+                if ($path -match '[/\\]') { throw 'The generated Prisma Client contains an unexpected nested path.' }
+                if ($previous[$path] -cne $next[$path]) {
+                    $operations += [PSCustomObject]@{ Path="$client/$path"; BeforeHash=$previous[$path]; AfterHash=$next[$path] }
+                }
+            }
+        }
         $expectedSource = @{}
         foreach ($path in $productionFiles.Keys) { $expectedSource[$path] = $productionFiles[$path] }
         foreach ($change in $changes) {
@@ -558,7 +664,7 @@ function Invoke-WorkspaceDeployment {
         }
         $manifest = [PSCustomObject]@{ Version=1; DeploymentId=$id; ProductionRoot=$production; WorkspaceRoot=$workspace
             CreatedAt=[DateTime]::UtcNow.ToString('o'); Status='Prepared'; BuildBackend=$buildBackend; BuildFrontend=$buildFrontend
-            PreviousWorkspacePaths=@($state.WorkspacePaths); Operations=$operations }
+            PreviousWorkspacePaths=@($state.WorkspacePaths); Operations=$operations; GoldLedgerSchema=[bool]$WithGoldLedgerSchema }
         $manifestPath = Join-ContainedPath $runRoot 'manifest.json'
         Write-DeploymentJson $manifestPath $manifest
         Assert-SameDigests $workspaceFiles (Get-SourceDigests $workspace) 'Workspace changed before deployment.'
@@ -583,7 +689,7 @@ function Invoke-WorkspaceDeployment {
                 if (-not (Test-EquivalentSourceFile (Join-ContainedPath $workspace $path) (Join-ContainedPath $production $path))) { throw "Workspace and production do not match: $path" }
             }
             Assert-SameDigests $expectedSource (Get-SourceDigests $production) 'Production source changed during deployment.'
-            Assert-SameDigests (ConvertTo-DigestMap $state.ProtectedFiles) (Get-ProtectedDigests $production) 'Production dependencies/schema changed during deployment.'
+            Assert-SameDigests $expectedProtected (Get-ProtectedDigests $production) 'Production dependencies/schema changed during deployment.'
             foreach ($side in @('backend', 'frontend')) {
                 $expectedOutput = ConvertTo-DigestMap $state.BackendOutput
                 if ($side -eq 'frontend') { $expectedOutput = ConvertTo-DigestMap $state.FrontendOutput }
@@ -620,6 +726,6 @@ function Invoke-WorkspaceDeployment {
 if (-not $LibraryOnly) {
     try {
         Invoke-WorkspaceDeployment -WorkspaceRoot $WorkspaceRoot -ProductionRoot $ProductionRoot -ServiceName $ServiceName `
-            -HealthBaseUrl $HealthBaseUrl -PublicBaseUrl $PublicBaseUrl -Initialize:$Initialize -Apply:$Apply -Validate:$Validate -Rollback $Rollback
+            -HealthBaseUrl $HealthBaseUrl -PublicBaseUrl $PublicBaseUrl -Initialize:$Initialize -Apply:$Apply -Validate:$Validate -WithGoldLedgerSchema:$WithGoldLedgerSchema -Rollback $Rollback
     } catch { Write-Error $_; exit 1 }
 }

@@ -18,6 +18,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { UserRole } from '../../types/auth.types';
 import BrandMark from '../common/BrandMark';
 import { useFeatures } from '../../hooks/useFeatures';
+import { useGoldLedgerAccess } from '../../services/goldLedger.service';
 
 // Navigation items with role-based visibility
 type NavItem = {
@@ -28,7 +29,7 @@ type NavItem = {
   children?: { name: string; href: string }[];
 };
 
-const getNavigation = (userRole: UserRole, canUsePath: (path: string) => boolean): NavItem[] => {
+const getNavigation = (userRole: UserRole, canUsePath: (path: string) => boolean, ledgerAllowed: boolean): NavItem[] => {
   const allItems: NavItem[] = [
     { name: 'Dashboard', href: '/app/dashboard', icon: HomeIcon, roles: 'all' },
     {
@@ -128,6 +129,9 @@ const getNavigation = (userRole: UserRole, canUsePath: (path: string) => boolean
       roles: [UserRole.ADMIN, UserRole.FACTORY_MANAGER],
     },
   ];
+  if (ledgerAllowed && userRole === UserRole.ADMIN) {
+    allItems.push({ name: 'Gold Ledger', href: '/app/gold-ledger', icon: ClipboardDocumentListIcon, roles: [UserRole.ADMIN] });
+  }
 
   return allItems.filter((item) => {
     if (item.roles === 'all') return true;
@@ -147,7 +151,8 @@ const Sidebar: React.FC<SidebarProps> = ({ sidebarOpen, setSidebarOpen }) => {
   const { user, logout } = useAuth();
   const { canUsePath } = useFeatures();
   const navigate = useNavigate();
-  const navigation = getNavigation(user?.role || UserRole.DEPARTMENT_WORKER, canUsePath);
+  const ledgerAccess = useGoldLedgerAccess();
+  const navigation = getNavigation(user?.role || UserRole.DEPARTMENT_WORKER, canUsePath, ledgerAccess.data === true);
   const [isExpanded, setIsExpanded] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean | undefined>>({});
   const location = useLocation();
